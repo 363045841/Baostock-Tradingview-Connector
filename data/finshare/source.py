@@ -56,7 +56,7 @@ def source_capabilities() -> dict[str, Any]:
     """返回 finshare 支持的期货源级能力声明。"""
     return {
         "instrumentTypes": ["future"],
-        "bars": {"periods": ["daily"], "adjustments": ["none"]},
+        "bars": {"periods": ["D"], "adjustments": ["none"]},
     }
 
 
@@ -86,7 +86,7 @@ def _instrument(symbol: str, exchange: str) -> dict[str, Any]:
         "currency": "CNY",
         "providerRef": {"futureCode": symbol},
         "capabilities": {
-            "bars": {"periods": ["daily"], "adjustments": ["none"]},
+            "bars": {"periods": ["D"], "adjustments": ["none"]},
             "snapshot": True,
         },
     }

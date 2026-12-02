@@ -160,7 +160,7 @@ POST /api/v1/market-data/bars
     "exchange": "SHFE",
     "providerRef": {"futureCode": "CU0"}
   },
-  "period": "daily",
+  "period": "D",
   "adjustment": "none",
   "limit": 100
 }
@@ -177,7 +177,7 @@ POST /api/v1/market-data/bars
     "symbol": "CU0",
     "exchange": "SHFE"
   },
-  "period": "daily",
+  "period": "D",
   "adjustment": "none",
   "limit": 100,
   "barAggregation": "original",

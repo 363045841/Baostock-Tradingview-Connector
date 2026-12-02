@@ -16,7 +16,7 @@ class FinshareSourceTest(unittest.TestCase):
         capabilities = source_capabilities()
         self.assertEqual(capabilities, {
             "instrumentTypes": ["future"],
-            "bars": {"periods": ["daily"], "adjustments": ["none"]},
+            "bars": {"periods": ["D"], "adjustments": ["none"]},
         })
 
     def test_search_maps_future_symbol_to_exchange(self):

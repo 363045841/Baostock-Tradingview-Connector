@@ -25,7 +25,7 @@ from data.finshare.source import source_capabilities as finshare_capabilities
 router = APIRouter()
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-Period = Literal["1min", "5min", "15min", "30min", "60min", "daily", "weekly", "monthly"]
+Period = Literal["1", "5", "15", "30", "60", "D", "W", "M"]
 Adjustment = Literal["qfq", "hfq", "none", "splits"]
 # 前端聚合口径契约：original 保留上游原生边界，aligned / europe-traditional 由数据源侧重采样
 BarAggregation = Literal["original", "aligned", "europe-traditional"]
@@ -35,16 +35,16 @@ _ORIGINAL_BAR_AGGREGATION = "original"
 _SUPPORTED_SOURCES = frozenset({"baostock", "tradingview", "finshare"})
 
 # TradingView 周期/复权到 tvDatafeed 的映射
-_TV_PERIODS = ["1min", "5min", "15min", "30min", "60min", "daily", "weekly", "monthly"]
+_TV_PERIODS = ["1", "5", "15", "30", "60", "D", "W", "M"]
 _TV_PERIOD_TO_TF = {
-    "1min": "1m",
-    "5min": "5m",
-    "15min": "15m",
-    "30min": "30m",
-    "60min": "1h",
-    "daily": "1d",
-    "weekly": "1w",
-    "monthly": "1M",
+    "1": "1m",
+    "5": "5m",
+    "15": "15m",
+    "30": "30m",
+    "60": "1h",
+    "D": "1d",
+    "W": "1w",
+    "M": "1M",
 }
 _TV_ADJUST_TO_TF = {"qfq": "dividends", "splits": "splits", "none": "none"}
 _TV_SOURCE_CAPABILITIES = {
@@ -56,14 +56,14 @@ _TV_SOURCE_CAPABILITIES = {
 }
 _MAX_BAR_LIMIT = 5000
 _TV_BARS_PER_DAY = {
-    "1min": 390,
-    "5min": 78,
-    "15min": 26,
-    "30min": 13,
-    "60min": 6.5,
-    "daily": 1,
-    "weekly": 1 / 7,
-    "monthly": 1 / 30,
+    "1": 390,
+    "5": 78,
+    "15": 26,
+    "30": 13,
+    "60": 6.5,
+    "D": 1,
+    "W": 1 / 7,
+    "M": 1 / 30,
 }
 
 # 会话/币种/时区按品种类型推断
@@ -147,7 +147,7 @@ def _date_from_ms(value: int) -> str:
 
 def _bar_window_start(before_timestamp: int | None, limit: int, period: str) -> str:
     """按周期估算满足分页请求所需的日期窗口起点。"""
-    if period in {"daily", "weekly", "monthly"}:
+    if period in {"D", "W", "M"}:
         # 日期型 SDK 没有 latest/offset 参数；读取完整日线历史才能覆盖到期或退市品种。
         return "1990-01-01"
     end = (
@@ -156,13 +156,13 @@ def _bar_window_start(before_timestamp: int | None, limit: int, period: str) -> 
         else datetime.now(SHANGHAI_TZ)
     )
     days_per_bar = {
-        "daily": 3,
-        "weekly": 21,
-        "monthly": 92,
-        "5min": 1 / 16,
-        "15min": 1 / 5,
-        "30min": 1 / 2,
-        "60min": 1,
+        "D": 3,
+        "W": 21,
+        "M": 92,
+        "5": 1 / 16,
+        "15": 1 / 5,
+        "30": 1 / 2,
+        "60": 1,
     }[period]
     return (end - timedelta(days=int(limit * days_per_bar) + 30)).date().isoformat()
 
@@ -201,7 +201,7 @@ def _tv_fetch_count(request: BarRequest) -> int:
 # ---------- Baostock ----------
 
 # Baostock 源级与品种级共用能力声明，与 _fetch_baostock_bars 的周期/复权实现保持一致
-_BAOSTOCK_BAR_PERIODS = ["5min", "15min", "30min", "60min", "daily", "weekly", "monthly"]
+_BAOSTOCK_BAR_PERIODS = ["5", "15", "30", "60", "D", "W", "M"]
 _BAOSTOCK_BAR_ADJUSTMENTS = ["qfq", "hfq", "none"]
 _BAOSTOCK_SOURCE_CAPABILITIES = {
     "instrumentTypes": ["stock"],
@@ -297,7 +297,7 @@ def _fetch_baostock_bars(request: BarRequest) -> dict:
     """按 V1 请求读取 Baostock 历史 K 线。"""
     if request.adjustment == "splits":
         raise _CapabilityError("Baostock does not support splits adjustment")
-    period_map = {"daily": "d", "weekly": "w", "monthly": "m", "5min": "5", "15min": "15", "30min": "30", "60min": "60"}
+    period_map = {"D": "d", "W": "w", "M": "m", "5": "5", "15": "15", "30": "30", "60": "60"}
     if request.period not in period_map:
         raise _CapabilityError(f"Baostock does not support {request.period}")
     stock_code = str((request.instrument.providerRef or {}).get("stockCode") or request.instrument.symbol)
@@ -371,7 +371,7 @@ def _search_finshare(request: InstrumentSearchRequest) -> dict:
 
 def _fetch_finshare_bars(request: BarRequest) -> dict:
     """按 V1 请求读取 finshare 期货日线。"""
-    if request.period != "daily" or request.adjustment != "none":
+    if request.period != "D" or request.adjustment != "none":
         raise _CapabilityError("finshare supports daily bars with none adjustment only")
     code = str((request.instrument.providerRef or {}).get("futureCode") or request.instrument.symbol)
     try:

@@ -21,7 +21,7 @@ def _request(source_id: str, **kwargs) -> BarRequest:
     return BarRequest.model_validate({
         "sourceId": source_id,
         "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
-        "period": "daily",
+        "period": "D",
         "adjustment": "none",
         "limit": 2,
         **kwargs,
@@ -78,7 +78,7 @@ class MarketDataV1BarsTest(unittest.TestCase):
         response = fetch_bars({
             "sourceId": "baostock",
             "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
-            "period": "daily",
+            "period": "D",
             "adjustment": "none",
             "limit": 0,
         })
@@ -90,7 +90,7 @@ class MarketDataV1BarsTest(unittest.TestCase):
         response = fetch_bars({
             "sourceId": "baostock",
             "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
-            "period": "daily",
+            "period": "D",
             "adjustment": "none",
             "limit": 2,
             "from": 1_000,
@@ -108,7 +108,7 @@ class MarketDataV1BarsTest(unittest.TestCase):
             result = fetch_bars({
                 "sourceId": "baostock",
                 "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
-                "period": "daily",
+                "period": "D",
                 "adjustment": "none",
                 "barAggregation": "original",
                 "limit": 2,
@@ -129,7 +129,7 @@ class MarketDataV1ProbeTest(unittest.TestCase):
             result = _probe_baostock()
         self.assertEqual(result["status"], "online")
         self.assertIn("stock", result["capabilities"]["instrumentTypes"])
-        self.assertIn("daily", result["capabilities"]["bars"]["periods"])
+        self.assertIn("D", result["capabilities"]["bars"]["periods"])
         self.assertIn("qfq", result["capabilities"]["bars"]["adjustments"])
 
     def test_tradingview_probe_declares_bar_capabilities(self):
@@ -138,5 +138,5 @@ class MarketDataV1ProbeTest(unittest.TestCase):
             result = _probe_tradingview()
         self.assertEqual(result["status"], "online")
         self.assertIn("index", result["capabilities"]["instrumentTypes"])
-        self.assertIn("daily", result["capabilities"]["bars"]["periods"])
+        self.assertIn("D", result["capabilities"]["bars"]["periods"])
         self.assertIn("none", result["capabilities"]["bars"]["adjustments"])
