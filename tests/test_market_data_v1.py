@@ -11,9 +11,11 @@ from api.market_data_v1 import (
     _fetch_tradingview_bars,
     _probe_baostock,
     _probe_tradingview,
+    _TV_PERIOD_TO_TF,
     fetch_bars,
 )
 from data.base import KlineBar
+from data.tradingview.source import _TF_MAP
 
 
 def _request(source_id: str, **kwargs) -> BarRequest:
@@ -72,6 +74,22 @@ class MarketDataV1BarsTest(unittest.TestCase):
             result = _fetch_tradingview_bars(_request("tradingview", beforeTimestamp=3_000))
         self.assertEqual([item["timestamp"] for item in result["items"]], [1_000, 2_000])
         source.latest_snapshot.assert_called_once()
+
+    def test_tradingview_four_hour_period_maps_to_4h_timeframe(self):
+        """4 小时周期走 tvDatafeed 的 4h 档位，而不是只停留在能力声明里。"""
+        bars = [
+            KlineBar(seq=1, ts_open=1_000, open=1, high=1, low=1, close=1, volume=1, closed=True),
+        ]
+        source = unittest.mock.MagicMock()
+        source.latest_snapshot.return_value = bars
+        with patch("api.market_data_v1.TradingViewSource", return_value=source):
+            result = _fetch_tradingview_bars(_request("tradingview", period="240"))
+        source.subscribe.assert_called_once_with("sh.600000", "4h")
+        self.assertEqual(result["period"], "240")
+
+    def test_tradingview_period_mapping_targets_supported_timeframes(self):
+        """能力声明里的每个周期都必须映射到数据源真实支持的 timeframe。"""
+        self.assertLessEqual(set(_TV_PERIOD_TO_TF.values()), set(_TF_MAP))
 
     def test_invalid_limit_returns_v1_invalid_request_response(self):
         """请求模型校验失败也返回 V1 标准错误码。"""
@@ -139,4 +157,5 @@ class MarketDataV1ProbeTest(unittest.TestCase):
         self.assertEqual(result["status"], "online")
         self.assertIn("index", result["capabilities"]["instrumentTypes"])
         self.assertIn("D", result["capabilities"]["bars"]["periods"])
+        self.assertIn("240", result["capabilities"]["bars"]["periods"])
         self.assertIn("none", result["capabilities"]["bars"]["adjustments"])

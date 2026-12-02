@@ -29,7 +29,7 @@ from data.finshare.source import source_capabilities as finshare_capabilities
 router = APIRouter()
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-Period = Literal["1", "5", "15", "30", "60", "D", "W", "M"]
+Period = Literal["1", "5", "15", "30", "60", "240", "D", "W", "M"]
 Adjustment = Literal["qfq", "hfq", "none", "splits"]
 # 前端聚合口径契约：original 保留上游原生边界，aligned / europe-traditional 由数据源侧重采样
 BarAggregation = Literal["original", "aligned", "europe-traditional"]
@@ -38,18 +38,19 @@ _ORIGINAL_BAR_AGGREGATION = "original"
 # 允许的 V1 数据源 ID
 _SUPPORTED_SOURCES = frozenset({"baostock", "tradingview", "finshare"})
 
-# TradingView 周期/复权到 tvDatafeed 的映射
-_TV_PERIODS = ["1", "5", "15", "30", "60", "D", "W", "M"]
+# TradingView 周期/复权到 tvDatafeed 的映射；能力声明由键集合派生，避免声明与实现漂移
 _TV_PERIOD_TO_TF = {
     "1": "1m",
     "5": "5m",
     "15": "15m",
     "30": "30m",
     "60": "1h",
+    "240": "4h",
     "D": "1d",
     "W": "1w",
     "M": "1M",
 }
+_TV_PERIODS = list(_TV_PERIOD_TO_TF)
 _TV_ADJUST_TO_TF = {"qfq": "dividends", "splits": "splits", "none": "none"}
 _TV_SOURCE_CAPABILITIES = {
     "instrumentTypes": ["stock", "index", "forex", "crypto", "unknown"],
@@ -65,6 +66,7 @@ _TV_BARS_PER_DAY = {
     "15": 26,
     "30": 13,
     "60": 6.5,
+    "240": 1.625,
     "D": 1,
     "W": 1 / 7,
     "M": 1 / 30,
