@@ -11,4 +11,5 @@ dependencies = [
     "pandas>=2.0.0",
     "tvdatafeed @ git+https://github.com/363045841/tvdatafeed.git",
     "finshare>=2.1.0",
+    "requests>=2.31.0",
 ]

@@ -1151,6 +1151,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "finshare" },
     { name = "pandas" },
+    { name = "requests" },
     { name = "tvdatafeed" },
     { name = "uvicorn" },
 ]
@@ -1161,6 +1162,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "finshare", specifier = ">=2.1.0" },
     { name = "pandas", specifier = ">=2.0.0" },
+    { name = "requests", specifier = ">=2.31.0" },
     { name = "tvdatafeed", git = "https://github.com/363045841/tvdatafeed.git" },
     { name = "uvicorn", specifier = ">=0.34.0" },
 ]

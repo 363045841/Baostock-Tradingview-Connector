@@ -29,6 +29,7 @@ uv run python server.py
 | `/api/tradingview/kdata` | GET | TradingView | 全球品种 K 线 |
 | `/api/v1/market-data/bars` | POST | finshare | 期货日线 K 线（`cu0`、`IF2409` 等） |
 | `/api/v1/market-data/snapshot` | POST | finshare | 期货实时快照 |
+| `/api/v1/market-data/symbol-logos/{market}` | POST | TradingView | 品牌图标 logoid 代理（`china` / `hongkong` / `america`） |
 
 ---
 
@@ -190,6 +191,17 @@ POST /api/v1/market-data/bars
 ---
 
 ## 3. TradingView 接口（全球品种）
+
+### POST /api/v1/market-data/symbol-logos/{market}
+
+浏览器不再直连 `scanner.tradingview.com`，由本服务代发品牌图标查询，避免跨域与反爬差异：
+
+```json
+{"symbols": {"tickers": ["SZSE:000001"]}, "columns": ["logoid"]}
+```
+
+`market` 只接受 `china` / `hongkong` / `america`；单次最多 80 个代码。响应沿用 V1 信封，
+`data` 为 TradingView 返回的 `{s, d}` 行；上游限流或网络失败统一返回 502。
 
 ### GET /api/tradingview/kdata
 

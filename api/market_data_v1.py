@@ -3,16 +3,20 @@
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 from uuid import uuid4
+import os
+import re
 import time
 from zoneinfo import ZoneInfo
 
 import baostock as bs
+import requests
 from fastapi import APIRouter, Body, Path
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from stock_service import get_stock_k_data
 from stock_directory import StockDirectoryError, search_stocks
+from data.tradingview.config import load_proxy_config
 from data.tradingview.source import TradingViewSource
 from data.tradingview.market_defaults import tv_auto_probe_plan
 from data.tradingview.symbol_lookup import lookup_tv_symbol_by_name
@@ -649,3 +653,87 @@ def fetch_snapshot(request: SnapshotRequest = Body(...)) -> dict | JSONResponse:
     if request.sourceId != "finshare":
         return _failure(400, "UNSUPPORTED_CAPABILITY", f"{request.sourceId} does not support snapshot")
     return _dispatch(_fetch_finshare_snapshot, request)
+
+
+# ---------- TradingView 品牌图标代理 ----------
+
+# 扫描接口按市场分路径；只开放前端实际使用的三个市场，避免变成任意路径代理。
+_SCANNER_MARKETS = frozenset({"china", "hongkong", "america"})
+_SCANNER_TICKER = re.compile(r"^[A-Za-z0-9_:.\-]{1,64}$")
+_MAX_SCANNER_TICKERS = 80
+_SCANNER_HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    # 固定浏览器 UA/Referer，避免服务端请求被 TV 的反爬策略区别对待。
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.tradingview.com/",
+    "Origin": "https://www.tradingview.com",
+}
+
+
+def _scanner_proxies() -> Optional[dict[str, str]]:
+    """按仓库既有的代理优先级返回 requests 的代理配置。"""
+    if os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"):
+        # requests 默认读取环境变量，显式返回 None 让优先级保持在环境变量。
+        return None
+    proxy = load_proxy_config()
+    proxies = {scheme: proxy[scheme] for scheme in ("http", "https") if proxy.get(scheme)}
+    return proxies or None
+
+
+def _fetch_symbol_logos(market: str, body: dict) -> list[dict]:
+    """代理 TradingView 扫描接口，只返回 `{s, d}` 行。"""
+    if market not in _SCANNER_MARKETS:
+        raise _RequestError(f"market must be one of {sorted(_SCANNER_MARKETS)}")
+    symbols = body.get("symbols")
+    tickers = symbols.get("tickers") if isinstance(symbols, dict) else None
+    if not isinstance(tickers, list) or not tickers:
+        raise _RequestError("symbols.tickers must be a non-empty array")
+    if len(tickers) > _MAX_SCANNER_TICKERS:
+        raise _RequestError(f"at most {_MAX_SCANNER_TICKERS} tickers per request")
+    cleaned: list[str] = []
+    for ticker in tickers:
+        if not isinstance(ticker, str) or not _SCANNER_TICKER.fullmatch(ticker.strip()):
+            raise _RequestError(f"invalid ticker: {ticker!r}")
+        cleaned.append(ticker.strip())
+
+    try:
+        response = requests.post(
+            f"https://scanner.tradingview.com/{market}/scan",
+            json={"symbols": {"tickers": cleaned}, "columns": ["logoid"]},
+            headers=_SCANNER_HEADERS,
+            proxies=_scanner_proxies(),
+            timeout=10,
+        )
+    except requests.RequestException as exc:
+        raise _UpstreamError(f"TradingView scanner request failed: {exc}") from exc
+    if response.status_code == 429:
+        raise _UpstreamError("TradingView scanner rate limit exceeded")
+    if response.status_code != 200:
+        raise _UpstreamError(f"TradingView scanner returned {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise _UpstreamError("TradingView scanner returned invalid JSON") from exc
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise _UpstreamError("TradingView scanner response is missing data")
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("s"), str) and isinstance(row.get("d"), list)
+    ]
+
+
+@router.post("/api/v1/market-data/symbol-logos/{market}", response_model=None)
+def fetch_symbol_logos(market: str, request: dict = Body(...)) -> dict | JSONResponse:
+    """浏览器品牌图标查询的同源代理；服务端请求 TV，避免浏览器 CORS。"""
+    try:
+        return _success(_fetch_symbol_logos(market, request))
+    except _RequestError as exc:
+        return _failure(400, exc.code, str(exc))
+    except _UpstreamError as exc:
+        return _failure(502, exc.code, str(exc))
