@@ -57,6 +57,8 @@ def source_capabilities() -> dict[str, Any]:
     return {
         "instrumentTypes": ["future"],
         "bars": {"periods": ["D"], "adjustments": ["none"]},
+        "aggregations": ["original"],
+        "liveBars": False,
     }
 
 
