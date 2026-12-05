@@ -118,7 +118,7 @@ class MarketDataV1BarsTest(unittest.TestCase):
         self.assertEqual(json.loads(response.body)["error"]["code"], "INVALID_REQUEST")
 
     def test_client_payload_with_bar_aggregation_and_cursor_is_accepted(self):
-        """前端固定携带 barAggregation / beforeTimestamp，必须被接受并回显聚合口径。"""
+        """前端固定携带 aggregation / beforeTimestamp，必须被接受并回显聚合口径。"""
         rows = [
             {"date": "2024-01-01", "open": "1", "high": "1", "low": "1", "close": "1", "volume": "1"},
         ]
@@ -128,11 +128,11 @@ class MarketDataV1BarsTest(unittest.TestCase):
                 "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
                 "period": "D",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 2,
                 "beforeTimestamp": 1_735_603_200_000,
             })
-        self.assertEqual(result["data"]["barAggregation"], "original")
+        self.assertEqual(result["data"]["aggregation"], "original")
         self.assertEqual(result["data"]["olderData"], "exhausted")
 
 

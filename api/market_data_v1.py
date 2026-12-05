@@ -32,7 +32,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 Period = Literal["1", "5", "15", "30", "60", "240", "D", "W", "M"]
 Adjustment = Literal["qfq", "hfq", "none", "splits"]
 # 前端聚合口径契约：original 保留上游原生边界，aligned / europe-traditional 由数据源侧重采样
-BarAggregation = Literal["original", "aligned", "europe-traditional"]
+BarAggregation = Literal["original", "utc", "ny-close"]
 _ORIGINAL_BAR_AGGREGATION = "original"
 
 # 允许的 V1 数据源 ID
@@ -58,6 +58,8 @@ _TV_SOURCE_CAPABILITIES = {
         "periods": _TV_PERIODS,
         "adjustments": ["qfq", "splits", "none"],
     },
+    "aggregations": ["original"],
+    "liveBars": False,
 }
 _MAX_BAR_LIMIT = 5000
 _TV_BARS_PER_DAY = {
@@ -77,6 +79,50 @@ _TV_SESSION_TZ = {
     "CN": "Asia/Shanghai",
     "HK": "Asia/Hong_Kong",
     "US": "America/New_York",
+}
+
+PROTOCOL_VERSION = "2"
+
+_CN_MARKET_MODEL = {
+    "id": "CN",
+    "timeZone": "Asia/Shanghai",
+    "dayBoundary": {"time": "00:00", "zone": "Asia/Shanghai"},
+    "sessions": [{"open": 570, "close": 690}, {"open": 780, "close": 900}],
+    "slotMinutes": 1,
+    "defaultAggregation": "original",
+    "supportedAggregations": ["original"],
+    "pageLimit": _MAX_BAR_LIMIT,
+    "tradingDays": [1, 2, 3, 4, 5],
+}
+
+_HK_MARKET_MODEL = {
+    "id": "HK",
+    "timeZone": "Asia/Hong_Kong",
+    "dayBoundary": {"time": "00:00", "zone": "Asia/Hong_Kong"},
+    "sessions": [{"open": 570, "close": 720}, {"open": 780, "close": 960}],
+    "slotMinutes": 1,
+    "defaultAggregation": "original",
+    "supportedAggregations": ["original"],
+    "pageLimit": _MAX_BAR_LIMIT,
+    "tradingDays": [1, 2, 3, 4, 5],
+}
+
+_US_MARKET_MODEL = {
+    "id": "US",
+    "timeZone": "America/New_York",
+    "dayBoundary": {"time": "00:00", "zone": "America/New_York"},
+    "sessions": [{"open": 570, "close": 960}],
+    "slotMinutes": 1,
+    "defaultAggregation": "original",
+    "supportedAggregations": ["original"],
+    "pageLimit": _MAX_BAR_LIMIT,
+    "tradingDays": [1, 2, 3, 4, 5],
+}
+
+_MARKET_MODELS_BY_SOURCE = {
+    "baostock": [_CN_MARKET_MODEL],
+    "finshare": [_CN_MARKET_MODEL],
+    "tradingview": [_CN_MARKET_MODEL, _HK_MARKET_MODEL, _US_MARKET_MODEL],
 }
 
 
@@ -105,7 +151,7 @@ class BarRequest(BaseModel):
     instrument: InstrumentReference
     period: Period
     adjustment: Adjustment
-    barAggregation: BarAggregation | None = None
+    aggregation: BarAggregation | None = None
     limit: int = Field(ge=1, le=_MAX_BAR_LIMIT)
     beforeTimestamp: int | None = Field(default=None, ge=0)
 
@@ -215,6 +261,8 @@ _BAOSTOCK_SOURCE_CAPABILITIES = {
         "periods": _BAOSTOCK_BAR_PERIODS,
         "adjustments": _BAOSTOCK_BAR_ADJUSTMENTS,
     },
+    "aggregations": ["original"],
+    "liveBars": False,
 }
 
 
@@ -229,7 +277,7 @@ def _instrument(code: str, name: str) -> dict[str, object]:
         "name": name or symbol,
         "instrumentType": "stock",
         "exchange": exchange,
-        "sessionId": "CN",
+        "marketModelId": "CN",
         "currency": "CNY",
         "providerRef": {"stockCode": code},
         "capabilities": {
@@ -336,7 +384,7 @@ def _fetch_baostock_bars(request: BarRequest) -> dict:
         "instrumentId": request.instrument.id,
         "period": request.period,
         "adjustment": request.adjustment,
-        "barAggregation": request.barAggregation or _ORIGINAL_BAR_AGGREGATION,
+        "aggregation": request.aggregation or _ORIGINAL_BAR_AGGREGATION,
         "timezone": "Asia/Shanghai",
         "volumeUnit": "share",
         "items": items,
@@ -393,7 +441,7 @@ def _fetch_finshare_bars(request: BarRequest) -> dict:
         "instrumentId": request.instrument.id,
         "period": request.period,
         "adjustment": request.adjustment,
-        "barAggregation": request.barAggregation or _ORIGINAL_BAR_AGGREGATION,
+        "aggregation": request.aggregation or _ORIGINAL_BAR_AGGREGATION,
         "timezone": "Asia/Shanghai",
         "volumeUnit": "contract",
         "items": items,
@@ -460,7 +508,7 @@ def _tv_instrument(symbol: str, exchange: str = "") -> dict[str, object]:
         "name": sym,
         "instrumentType": _tv_instrument_type(sym, ex),
         "exchange": ex or "AUTO",
-        "sessionId": session,
+        "marketModelId": session,
         "currency": currency,
         "providerRef": {"exchange": ex, "symbol": sym},
         "capabilities": {
@@ -559,7 +607,7 @@ def _fetch_tradingview_bars(request: BarRequest) -> dict:
         "instrumentId": request.instrument.id,
         "period": request.period,
         "adjustment": request.adjustment,
-        "barAggregation": request.barAggregation or _ORIGINAL_BAR_AGGREGATION,
+        "aggregation": request.aggregation or _ORIGINAL_BAR_AGGREGATION,
         "timezone": _TV_SESSION_TZ.get(session, "UTC"),
         "items": items,
         "olderData": _older_data(len(items), request.limit),
@@ -605,16 +653,20 @@ _HANDLERS = {
 }
 
 
-@router.get("/api/v1/market-data/sources/{sourceId}/probe", response_model=None)
+@router.get("/api/v2/market-data/sources/{sourceId}/probe", response_model=None)
 def probe_market_data_source(source_id: str = Path(alias="sourceId")) -> dict | JSONResponse:
-    """探测数据源可用性。"""
+    """探测数据源可用性，并补全 v2 的协议版本与市场模型。"""
     error = _source_error(source_id)
     if error:
         return error
-    return _dispatch(_HANDLERS["probe"][source_id])
+    result = _dispatch(_HANDLERS["probe"][source_id])
+    if isinstance(result, dict):
+        result["protocolVersion"] = PROTOCOL_VERSION
+        result["marketModels"] = _MARKET_MODELS_BY_SOURCE[source_id]
+    return result
 
 
-@router.post("/api/v1/market-data/instruments/search", response_model=None)
+@router.post("/api/v2/market-data/instruments/search", response_model=None)
 def search_instruments(request: InstrumentSearchRequest = Body(...)) -> dict | JSONResponse:
     """搜索数据源标准品种目录。"""
     error = _source_error(request.sourceId)
@@ -623,7 +675,7 @@ def search_instruments(request: InstrumentSearchRequest = Body(...)) -> dict | J
     return _dispatch(_HANDLERS["search"][request.sourceId], request)
 
 
-@router.post("/api/v1/market-data/bars", response_model=None)
+@router.post("/api/v2/market-data/bars", response_model=None)
 def fetch_bars(request: dict = Body(...)) -> dict | JSONResponse:
     """按 V1 请求读取数据源历史 K 线。"""
     try:
@@ -636,7 +688,7 @@ def fetch_bars(request: dict = Body(...)) -> dict | JSONResponse:
     return _dispatch(_HANDLERS["bars"][parsed_request.sourceId], parsed_request)
 
 
-@router.post("/api/v1/market-data/timeshare")
+@router.post("/api/v2/market-data/timeshare")
 def fetch_time_share(request: dict = Body(...)) -> JSONResponse:
     """声明当前数据源均未提供 V1 分时能力。"""
     source_id = str(request.get("sourceId", ""))
@@ -646,7 +698,7 @@ def fetch_time_share(request: dict = Body(...)) -> JSONResponse:
     return _failure(400, "UNSUPPORTED_CAPABILITY", f"{source_id} does not support timeshare")
 
 
-@router.post("/api/v1/market-data/snapshot", response_model=None)
+@router.post("/api/v2/market-data/snapshot", response_model=None)
 def fetch_snapshot(request: SnapshotRequest = Body(...)) -> dict | JSONResponse:
     """读取数据源实时快照；当前由 finshare 提供期货快照。"""
     error = _source_error(request.sourceId)
@@ -730,7 +782,7 @@ def _fetch_symbol_logos(market: str, body: dict) -> list[dict]:
     ]
 
 
-@router.post("/api/v1/market-data/symbol-logos/{market}", response_model=None)
+@router.post("/api/v2/market-data/symbol-logos/{market}", response_model=None)
 def fetch_symbol_logos(market: str, request: dict = Body(...)) -> dict | JSONResponse:
     """浏览器品牌图标查询的同源代理；服务端请求 TV，避免浏览器 CORS。"""
     try:
