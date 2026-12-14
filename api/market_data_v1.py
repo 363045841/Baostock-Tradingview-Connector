@@ -1,6 +1,6 @@
 """Baostock / TradingView V1 行情协议路由与字段转换。"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 from uuid import uuid4
 import os
@@ -347,20 +347,45 @@ def _search_baostock(request: InstrumentSearchRequest) -> dict:
     return {"items": [_instrument(entry.code, entry.code_name) for entry in entries]}
 
 
-def _fetch_baostock_bars(request: BarRequest) -> dict:
-    """按 V1 请求读取 Baostock 历史 K 线。"""
-    if request.adjustment == "splits":
-        raise _CapabilityError("Baostock does not support splits adjustment")
-    period_map = {"D": "d", "W": "w", "M": "m", "5": "5", "15": "15", "30": "30", "60": "60"}
-    if request.period not in period_map:
-        raise _CapabilityError(f"Baostock does not support {request.period}")
-    stock_code = str((request.instrument.providerRef or {}).get("stockCode") or request.instrument.symbol)
+# Baostock 日期型周期没有 latest/offset 参数，按由近到远的窗口渐进回溯；1990 年仅作兜底。
+_BAOSTOCK_HISTORY_FLOOR = date(1990, 1, 1)
+_BAOSTOCK_HISTORY_LOOKBACK_YEARS = (3, 10, 20)
+# 单次切片不超过 7 个日历年（约 1700 根，小于 Baostock 单页 2000 根），避免多页长范围查询卡住。
+_BAOSTOCK_FETCH_SLICE_YEARS = 7
+
+
+def _baostock_history_starts(end_date: str) -> list[str]:
+    """返回 Baostock 日/周/月线由近到远的查询起点，最后兜底到 1990-01-01。"""
+    end = date.fromisoformat(end_date)
+    starts: list[str] = []
+    for years in _BAOSTOCK_HISTORY_LOOKBACK_YEARS:
+        try:
+            candidate = end.replace(year=end.year - years)
+        except ValueError:
+            candidate = end.replace(year=end.year - years, day=28)
+        start = max(candidate, _BAOSTOCK_HISTORY_FLOOR).isoformat()
+        if not starts or starts[-1] != start:
+            starts.append(start)
+    floor = _BAOSTOCK_HISTORY_FLOOR.isoformat()
+    if starts[-1] != floor:
+        starts.append(floor)
+    return starts
+
+
+def _baostock_rows(
+    stock_code: str,
+    start_date: str,
+    end_date: str,
+    frequency: str,
+    adjustflag: str,
+) -> list[dict]:
+    """查询一段 Baostock K 线并转换为内部条目。"""
     result = get_stock_k_data(
         stock_code=stock_code,
-        start_date=_bar_window_start(request.beforeTimestamp, request.limit, request.period),
-        end_date=_bar_window_end(request.beforeTimestamp),
-        frequency=period_map[request.period],
-        adjustflag={"qfq": "2", "hfq": "1", "none": "3"}[request.adjustment],
+        start_date=start_date,
+        end_date=end_date,
+        frequency=frequency,
+        adjustflag=adjustflag,
     )
     if not result.get("success"):
         raise _UpstreamError(result.get("error_msg", "Baostock query failed"))
@@ -379,7 +404,67 @@ def _fetch_baostock_bars(request: BarRequest) -> dict:
             "changePercent": _number(row.get("pctChg")),
             "turnoverRate": _number(row.get("turn")),
         })
-    items = _paginate_bars(items, request.limit, request.beforeTimestamp)
+    return items
+
+
+def _fetch_baostock_bars(request: BarRequest) -> dict:
+    """按 V1 请求读取 Baostock 历史 K 线。"""
+    if request.adjustment == "splits":
+        raise _CapabilityError("Baostock does not support splits adjustment")
+    period_map = {"D": "d", "W": "w", "M": "m", "5": "5", "15": "15", "30": "30", "60": "60"}
+    if request.period not in period_map:
+        raise _CapabilityError(f"Baostock does not support {request.period}")
+    stock_code = str((request.instrument.providerRef or {}).get("stockCode") or request.instrument.symbol)
+    end_date = _bar_window_end(request.beforeTimestamp)
+    frequency = period_map[request.period]
+    adjustflag = {"qfq": "2", "hfq": "1", "none": "3"}[request.adjustment]
+    items: list[dict] = []
+    if request.period == "D":
+        # 日线先取近 3 年；不足 limit 时只补更早的切片，使覆盖范围陆续扩到 10 年、20 年、1990。
+        # 每个切片不超过 7 个日历年（约 1700 根，小于 Baostock 单页 2000 根），
+        # 避免对超长日期范围做整段查询或跨页翻页，否则上游可能长时间不返回。
+        if date.fromisoformat(end_date) < _BAOSTOCK_HISTORY_FLOOR:
+            rows = _baostock_rows(
+                stock_code, _BAOSTOCK_HISTORY_FLOOR.isoformat(), end_date, frequency, adjustflag
+            )
+            items = _paginate_bars(rows, request.limit, request.beforeTimestamp)
+        else:
+            coverage_starts = [date.fromisoformat(start) for start in _baostock_history_starts(end_date)]
+            slice_end = date.fromisoformat(end_date)
+            for coverage_start in coverage_starts:
+                while slice_end >= coverage_start:
+                    try:
+                        candidate = slice_end.replace(year=slice_end.year - _BAOSTOCK_FETCH_SLICE_YEARS)
+                    except ValueError:
+                        candidate = slice_end.replace(year=slice_end.year - _BAOSTOCK_FETCH_SLICE_YEARS, day=28)
+                    start = max(candidate, coverage_start)
+                    items.extend(
+                        _baostock_rows(stock_code, start.isoformat(), slice_end.isoformat(), frequency, adjustflag)
+                    )
+                    items = _paginate_bars(items, request.limit, request.beforeTimestamp)
+                    slice_end = start - timedelta(days=1)
+                    if len(items) >= request.limit:
+                        break
+                if len(items) >= request.limit:
+                    break
+    elif request.period in {"W", "M"}:
+        # 周/月线由上游按完整历史聚合，用同一结束日期的前缀窗口向前扩，保持周期边界口径一致。
+        starts = _baostock_history_starts(end_date)
+        for index, start_date in enumerate(starts):
+            rows = _baostock_rows(stock_code, start_date, end_date, frequency, adjustflag)
+            items = _paginate_bars(rows, request.limit, request.beforeTimestamp)
+            if len(items) >= request.limit or index == len(starts) - 1:
+                break
+    else:
+        # 分钟线沿用原估算窗口，只查一次。
+        rows = _baostock_rows(
+            stock_code,
+            _bar_window_start(request.beforeTimestamp, request.limit, request.period),
+            end_date,
+            frequency,
+            adjustflag,
+        )
+        items = _paginate_bars(rows, request.limit, request.beforeTimestamp)
     return {
         "instrumentId": request.instrument.id,
         "period": request.period,
