@@ -2,6 +2,28 @@ import baostock as bs
 import pandas as pd
 from typing import Optional
 
+# Baostock 不同 frequency 支持的历史行情字段不同，必须在查询前一次性选定，不能混用日线字段。
+_DAILY_K_FIELDS = "date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,pctChg,isST"
+_WEEKLY_MONTHLY_K_FIELDS = "date,code,open,high,low,close,volume,amount,adjustflag,turn,pctChg"
+_MINUTE_K_FIELDS = "date,time,code,open,high,low,close,volume,amount,adjustflag"
+_K_FIELDS_BY_FREQUENCY = {
+    "d": _DAILY_K_FIELDS,
+    "w": _WEEKLY_MONTHLY_K_FIELDS,
+    "m": _WEEKLY_MONTHLY_K_FIELDS,
+    "5": _MINUTE_K_FIELDS,
+    "15": _MINUTE_K_FIELDS,
+    "30": _MINUTE_K_FIELDS,
+    "60": _MINUTE_K_FIELDS,
+}
+
+
+def _default_k_fields(frequency: str) -> str:
+    """按周期返回 Baostock 支持的默认字段集；未知周期直接报错，不回退到日线字段。"""
+    try:
+        return _K_FIELDS_BY_FREQUENCY[frequency]
+    except KeyError:
+        raise ValueError(f"unsupported baostock k-data frequency: {frequency!r}") from None
+
 
 def get_stock_k_data(
     stock_code: str,
@@ -20,13 +42,13 @@ def get_stock_k_data(
         end_date: 结束日期，格式 "2024-12-31"
         frequency: 数据频率，d=日 k线, w=周, m=月, 5=5分钟, 15=15分钟, 30=30分钟, 60=60分钟
         adjustflag: 复权类型，1=后复权, 2=前复权, 3=不复权
-        fields: 查询字段，默认使用全部字段
+        fields: 查询字段，留空时按 frequency 选择 Baostock 支持的字段集
 
     Returns:
         dict: 包含股票数据的字典
     """
     if fields is None:
-        fields = "date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,pctChg,isST"
+        fields = _default_k_fields(frequency)
 
     # 登陆系统
     lg = bs.login()
