@@ -1,11 +1,10 @@
 """Baostock / TradingView V1 行情协议路由与字段转换。"""
 
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional
+from typing import Optional
 from uuid import uuid4
 import os
 import re
-import time
 from zoneinfo import ZoneInfo
 
 import baostock as bs
@@ -14,13 +13,14 @@ from fastapi import APIRouter, Body, Path
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from . import protocol_models as pm
+
 from stock_service import get_stock_k_data
 from stock_directory import StockDirectoryError, search_stocks
 from data.tradingview.config import load_proxy_config
 from data.tradingview.source import TradingViewSource
 from data.tradingview.market_defaults import tv_auto_probe_plan
 from data.tradingview.symbol_lookup import lookup_tv_symbol_by_name
-from data.datetime_ts import epoch_to_date_str
 from data.finshare.source import fetch_bars as fetch_finshare_bars
 from data.finshare.source import fetch_snapshot as fetch_finshare_snapshot
 from data.finshare.source import search as search_finshare
@@ -29,13 +29,7 @@ from data.finshare.source import source_capabilities as finshare_capabilities
 router = APIRouter()
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-Period = Literal["1", "5", "15", "30", "60", "240", "D", "W", "M"]
-Adjustment = Literal["qfq", "hfq", "none", "splits"]
-# 前端聚合口径契约：original 保留上游原生边界，aligned / europe-traditional 由数据源侧重采样
-BarAggregation = Literal["original", "utc", "ny-close"]
-_ORIGINAL_BAR_AGGREGATION = "original"
-
-# 允许的 V1 数据源 ID
+# 数据源 ID
 _SUPPORTED_SOURCES = frozenset({"baostock", "tradingview", "finshare"})
 
 # TradingView 周期/复权到 tvDatafeed 的映射；能力声明由键集合派生，避免声明与实现漂移
@@ -60,6 +54,7 @@ _TV_SOURCE_CAPABILITIES = {
     },
     "aggregations": ["original"],
     "liveBars": False,
+    "timeShare": False,
 }
 _MAX_BAR_LIMIT = 5000
 _TV_BARS_PER_DAY = {
@@ -72,13 +67,6 @@ _TV_BARS_PER_DAY = {
     "D": 1,
     "W": 1 / 7,
     "M": 1 / 30,
-}
-
-# 会话/币种/时区按品种类型推断
-_TV_SESSION_TZ = {
-    "CN": "Asia/Shanghai",
-    "HK": "Asia/Hong_Kong",
-    "US": "America/New_York",
 }
 
 PROTOCOL_VERSION = "2"
@@ -126,43 +114,22 @@ _MARKET_MODELS_BY_SOURCE = {
 }
 
 
-class InstrumentReference(BaseModel):
-    """V1 请求中的品种引用。"""
-
-    id: str
-    symbol: str
-    exchange: str
-    providerRef: dict[str, str | int | float | bool] | None = None
-
-
-class InstrumentSearchRequest(BaseModel):
-    """V1 品种搜索请求。"""
-
-    sourceId: str = Field(min_length=1)
-    keyword: str = Field(min_length=1, max_length=128)
-    limit: int = Field(ge=1, le=100)
-    instrumentTypes: list[str] | None = None
-
-
-class BarRequest(BaseModel):
-    """V1 K 线查询请求。"""
-
-    sourceId: str = Field(min_length=1)
-    instrument: InstrumentReference
-    period: Period
-    adjustment: Adjustment
-    aggregation: BarAggregation | None = None
-    limit: int = Field(ge=1, le=_MAX_BAR_LIMIT)
-    beforeTimestamp: int | None = Field(default=None, ge=0)
-
-    model_config = {"extra": "forbid"}
+# 请求/响应 DTO 使用 Schema 生成的协议模型。
+InstrumentReference = pm.InstrumentReference
+InstrumentSearchRequest = pm.InstrumentSearchRequest
+BarRequest = pm.BarsRequest
 
 
 class SnapshotRequest(BaseModel):
     """V1 期货实时快照请求。"""
 
     sourceId: str = Field(min_length=1)
-    instrument: InstrumentReference
+    instrument: pm.InstrumentReference
+
+
+def _provider_ref(instrument: pm.InstrumentReference) -> dict:
+    """展开协议 ProviderRef RootModel 为普通字典。"""
+    return dict(instrument.providerRef.root)
 
 
 def _request_id() -> str:
@@ -171,16 +138,47 @@ def _request_id() -> str:
 
 
 def _success(data: object) -> dict[str, object]:
-    """包装 V1 成功响应。"""
-    return {"data": data, "requestId": _request_id()}
+    """按协议生成的成功 envelope 输出。"""
+    payload = (
+        data.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        if hasattr(data, "model_dump")
+        else data
+    )
+    return pm.SuccessEnvelope(data=payload, requestId=_request_id()).model_dump(
+        mode="json", by_alias=True, exclude_unset=True
+    )
 
 
-def _failure(status: int, code: str, message: str, details: Optional[dict] = None) -> JSONResponse:
-    """构造 V1 标准错误响应。"""
-    error: dict[str, object] = {"code": code, "message": message}
-    if details:
-        error["details"] = details
-    return JSONResponse(status_code=status, content={"error": error, "requestId": _request_id()})
+def _failure(status: int, code: str, message: str) -> JSONResponse:
+    """按协议生成的错误 envelope 输出。"""
+    payload = pm.ErrorEnvelope(
+        error=pm.ErrorBody(code=pm.ProtocolErrorCode(code), message=message),
+        requestId=_request_id(),
+    ).model_dump(mode="json", by_alias=True, exclude_unset=True)
+    return JSONResponse(status_code=status, content=payload)
+
+
+def _bar_item(**fields: object) -> dict[str, object]:
+    """只保留有值字段，避免序列化出 null 违反协议可选字段语义。"""
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+def _bars_data(items: list[dict[str, object]], limit: int) -> pm.BarsData:
+    """按协议校验 K 线响应，非法字段显式按上游错误处理。"""
+    try:
+        return pm.BarsData.model_validate(
+            {"items": items, "olderData": _older_data(len(items), limit)}
+        )
+    except ValidationError as exc:
+        raise _UpstreamError(f"invalid bars payload: {exc}") from exc
+
+
+def _search_data(items: list[dict[str, object]]) -> pm.InstrumentSearchData:
+    """按协议校验搜索响应。"""
+    try:
+        return pm.InstrumentSearchData.model_validate({"items": items})
+    except ValidationError as exc:
+        raise _UpstreamError(f"invalid instrument payload: {exc}") from exc
 
 
 def _source_error(source_id: str) -> Optional[JSONResponse]:
@@ -246,7 +244,7 @@ def _tv_fetch_count(request: BarRequest) -> int:
         return request.limit
     cursor = datetime.fromtimestamp(request.beforeTimestamp / 1000, tz=timezone.utc)
     elapsed_days = max(0, (datetime.now(timezone.utc) - cursor).total_seconds() / 86400)
-    estimated = int(elapsed_days * _TV_BARS_PER_DAY[request.period] * 1.2) + request.limit + 2
+    estimated = int(elapsed_days * _TV_BARS_PER_DAY[request.period.value] * 1.2) + request.limit + 2
     return min(_MAX_BAR_LIMIT, max(request.limit, estimated))
 
 
@@ -263,6 +261,7 @@ _BAOSTOCK_SOURCE_CAPABILITIES = {
     },
     "aggregations": ["original"],
     "liveBars": False,
+    "timeShare": False,
 }
 
 
@@ -279,12 +278,15 @@ def _instrument(code: str, name: str) -> dict[str, object]:
         "exchange": exchange,
         "marketModelId": "CN",
         "currency": "CNY",
+        "volumeUnit": "share",
         "providerRef": {"stockCode": code},
         "capabilities": {
             "bars": {
                 "periods": _BAOSTOCK_BAR_PERIODS,
                 "adjustments": _BAOSTOCK_BAR_ADJUSTMENTS,
-            }
+            },
+            "tradingCalendar": False,
+            "timeShare": False,
         },
     }
 
@@ -308,16 +310,14 @@ def _number(value: object) -> Optional[float]:
 
 
 def _probe_baostock() -> dict:
-    """探测 Baostock 登录与上游可用性，并声明股票 K 线能力。"""
-    started = time.perf_counter()
+    """探测 Baostock 登录状态。"""
     login = None
     try:
         login = bs.login()
         online = login.error_code == "0"
-        data = {
+        data: dict[str, object] = {
             "status": "online" if online else "offline",
             "checkedAt": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "latencyMs": round((time.perf_counter() - started) * 1000, 2),
             "capabilities": _BAOSTOCK_SOURCE_CAPABILITIES,
         }
         if not online:
@@ -327,7 +327,6 @@ def _probe_baostock() -> dict:
         return {
             "status": "offline",
             "checkedAt": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "latencyMs": round((time.perf_counter() - started) * 1000, 2),
             "message": str(exc),
             "capabilities": _BAOSTOCK_SOURCE_CAPABILITIES,
         }
@@ -336,127 +335,133 @@ def _probe_baostock() -> dict:
             bs.logout()
 
 
-def _search_baostock(request: InstrumentSearchRequest) -> dict:
-    """搜索本地股票目录快照并转换为 V1 品种描述。"""
-    if request.instrumentTypes is not None and "stock" not in request.instrumentTypes:
-        return {"items": []}
+def _search_baostock(request: InstrumentSearchRequest) -> pm.InstrumentSearchData:
+    """按关键词搜索股票目录并映射为协议品种描述。"""
+    allowed = {item.value for item in request.instrumentTypes} if request.instrumentTypes else None
+    if allowed is not None and "stock" not in allowed:
+        return _search_data([])
     try:
         entries = search_stocks(request.keyword, request.limit)
     except StockDirectoryError as exc:
         raise _UpstreamError(str(exc)) from exc
-    return {"items": [_instrument(entry.code, entry.code_name) for entry in entries]}
+    return _search_data([_instrument(entry.code, entry.code_name) for entry in entries])
 
-
-def _fetch_baostock_bars(request: BarRequest) -> dict:
-    """按 V1 请求读取 Baostock 历史 K 线。"""
-    if request.adjustment == "splits":
+def _fetch_baostock_bars(request: BarRequest) -> pm.BarsData:
+    """读取 Baostock 历史 K 线并映射为协议 BarsData。"""
+    period = request.period.value
+    adjustment = request.adjustment.value
+    if adjustment == "splits":
         raise _CapabilityError("Baostock does not support splits adjustment")
+    if request.aggregation != pm.BarAggregation.original:
+        raise _CapabilityError("Baostock supports original aggregation only")
     period_map = {"D": "d", "W": "w", "M": "m", "5": "5", "15": "15", "30": "30", "60": "60"}
-    if request.period not in period_map:
-        raise _CapabilityError(f"Baostock does not support {request.period}")
-    stock_code = str((request.instrument.providerRef or {}).get("stockCode") or request.instrument.symbol)
+    if period not in period_map:
+        raise _CapabilityError(f"Baostock does not support {period}")
+    ref = _provider_ref(request.instrument)
+    stock_code = ref.get("stockCode")
+    if not isinstance(stock_code, str) or not stock_code:
+        raise _RequestError("instrument.providerRef.stockCode is required")
     result = get_stock_k_data(
         stock_code=stock_code,
-        start_date=_bar_window_start(request.beforeTimestamp, request.limit, request.period),
+        start_date=_bar_window_start(request.beforeTimestamp, request.limit, period),
         end_date=_bar_window_end(request.beforeTimestamp),
-        frequency=period_map[request.period],
-        adjustflag={"qfq": "2", "hfq": "1", "none": "3"}[request.adjustment],
+        frequency=period_map[period],
+        adjustflag={"qfq": "2", "hfq": "1", "none": "3"}[adjustment],
     )
     if not result.get("success"):
         raise _UpstreamError(result.get("error_msg", "Baostock query failed"))
     items = []
     for row in result.get("data", []):
         timestamp = _timestamp_ms(row)
-        items.append({
-            "timestamp": timestamp,
-            "date": str(row.get("date", "")),
-            "open": _number(row.get("open")),
-            "high": _number(row.get("high")),
-            "low": _number(row.get("low")),
-            "close": _number(row.get("close")),
-            "volume": _number(row.get("volume")),
-            "turnover": _number(row.get("amount")),
-            "changePercent": _number(row.get("pctChg")),
-            "turnoverRate": _number(row.get("turn")),
-        })
+        items.append(
+            _bar_item(
+                timestamp=timestamp,
+                open=_number(row.get("open")),
+                high=_number(row.get("high")),
+                low=_number(row.get("low")),
+                close=_number(row.get("close")),
+                volume=_number(row.get("volume")),
+                turnover=_number(row.get("amount")),
+                changePercent=_number(row.get("pctChg")),
+                turnoverRate=_number(row.get("turn")),
+            )
+        )
     items = _paginate_bars(items, request.limit, request.beforeTimestamp)
-    return {
-        "instrumentId": request.instrument.id,
-        "period": request.period,
-        "adjustment": request.adjustment,
-        "aggregation": request.aggregation or _ORIGINAL_BAR_AGGREGATION,
-        "timezone": "Asia/Shanghai",
-        "volumeUnit": "share",
-        "items": items,
-        "olderData": _older_data(len(items), request.limit),
-    }
-
+    return _bars_data(items, request.limit)
 
 # ---------- finshare 期货 ----------
 
 def _probe_finshare() -> dict:
-    """探测 finshare 是否可导入，并声明期货数据能力。"""
-    started = time.perf_counter()
+    """探测 finshare 期货数据源是否可用。"""
     try:
         import finshare  # noqa: F401
 
         return {
             "status": "online",
             "checkedAt": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "latencyMs": round((time.perf_counter() - started) * 1000, 2),
             "capabilities": finshare_capabilities(),
         }
     except Exception as exc:
         return {
             "status": "offline",
             "checkedAt": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "latencyMs": round((time.perf_counter() - started) * 1000, 2),
             "message": str(exc),
             "capabilities": finshare_capabilities(),
         }
 
 
-def _search_finshare(request: InstrumentSearchRequest) -> dict:
-    """搜索 finshare 期货代码并转换为 V1 品种描述。"""
-    if request.instrumentTypes is not None and "future" not in request.instrumentTypes:
-        return {"items": []}
-    return {"items": search_finshare(request.keyword, request.limit)}
+def _search_finshare(request: InstrumentSearchRequest) -> pm.InstrumentSearchData:
+    """搜索 finshare 期货目录并映射为协议品种描述。"""
+    allowed = {item.value for item in request.instrumentTypes} if request.instrumentTypes else None
+    if allowed is not None and "future" not in allowed:
+        return _search_data([])
+    return _search_data(search_finshare(request.keyword, request.limit))
 
-
-def _fetch_finshare_bars(request: BarRequest) -> dict:
-    """按 V1 请求读取 finshare 期货日线。"""
-    if request.period != "D" or request.adjustment != "none":
+def _fetch_finshare_bars(request: BarRequest) -> pm.BarsData:
+    """读取 finshare 期货日线并映射为协议 BarsData。"""
+    period = request.period.value
+    adjustment = request.adjustment.value
+    if period != "D" or adjustment != "none":
         raise _CapabilityError("finshare supports daily bars with none adjustment only")
-    code = str((request.instrument.providerRef or {}).get("futureCode") or request.instrument.symbol)
+    if request.aggregation != pm.BarAggregation.original:
+        raise _CapabilityError("finshare supports original aggregation only")
+    ref = _provider_ref(request.instrument)
+    code = ref.get("futureCode")
+    if not isinstance(code, str) or not code:
+        raise _RequestError("instrument.providerRef.futureCode is required")
     try:
-        items = fetch_finshare_bars(
+        raw_items = fetch_finshare_bars(
             code,
-            _bar_window_start(request.beforeTimestamp, request.limit, request.period),
+            _bar_window_start(request.beforeTimestamp, request.limit, period),
             _bar_window_end(request.beforeTimestamp),
         )
     except Exception as exc:
         raise _UpstreamError(str(exc)) from exc
+    items = [
+        _bar_item(
+            timestamp=item.get("timestamp"),
+            open=item.get("open"),
+            high=item.get("high"),
+            low=item.get("low"),
+            close=item.get("close"),
+            volume=item.get("volume"),
+            turnover=item.get("turnover"),
+        )
+        for item in raw_items
+    ]
     items = _paginate_bars(items, request.limit, request.beforeTimestamp)
-    return {
-        "instrumentId": request.instrument.id,
-        "period": request.period,
-        "adjustment": request.adjustment,
-        "aggregation": request.aggregation or _ORIGINAL_BAR_AGGREGATION,
-        "timezone": "Asia/Shanghai",
-        "volumeUnit": "contract",
-        "items": items,
-        "olderData": _older_data(len(items), request.limit),
-    }
-
+    return _bars_data(items, request.limit)
 
 def _fetch_finshare_snapshot(request: SnapshotRequest) -> dict:
-    """按 V1 请求读取 finshare 期货实时快照。"""
-    code = str((request.instrument.providerRef or {}).get("futureCode") or request.instrument.symbol)
+    """读取 finshare 期货实时快照（provider 私有扩展端点）。"""
+    ref = _provider_ref(request.instrument)
+    code = ref.get("futureCode")
+    if not isinstance(code, str) or not code:
+        raise _RequestError("instrument.providerRef.futureCode is required")
     try:
         return {"instrumentId": request.instrument.id, **fetch_finshare_snapshot(code)}
     except Exception as exc:
         raise _UpstreamError(str(exc)) from exc
-
 
 # ---------- TradingView ----------
 
@@ -515,34 +520,34 @@ def _tv_instrument(symbol: str, exchange: str = "") -> dict[str, object]:
             "bars": {
                 "periods": _TV_PERIODS,
                 "adjustments": ["qfq", "splits", "none"],
-            }
+            },
+            "tradingCalendar": False,
+            "timeShare": False,
         },
     }
 
 
 def _probe_tradingview() -> dict:
-    """探测 tvDatafeed 是否可导入（TradingView 无本地登录状态）。"""
-    started = time.perf_counter()
+    """探测 tvDatafeed 是否可用。"""
     try:
         import tvDatafeed  # noqa: F401
 
         return {
             "status": "online",
             "checkedAt": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "latencyMs": round((time.perf_counter() - started) * 1000, 2),
             "capabilities": _TV_SOURCE_CAPABILITIES,
         }
     except Exception as exc:
         return {
             "status": "offline",
             "checkedAt": int(datetime.now(timezone.utc).timestamp() * 1000),
-            "latencyMs": round((time.perf_counter() - started) * 1000, 2),
             "message": str(exc),
+            "capabilities": _TV_SOURCE_CAPABILITIES,
         }
 
 
-def _search_tradingview(request: InstrumentSearchRequest) -> dict:
-    """按名称映射或自动探测推断 TradingView 品种。"""
+def _search_tradingview(request: InstrumentSearchRequest) -> pm.InstrumentSearchData:
+    """按关键词自动探测并返回 TradingView 品种描述。"""
     keyword = request.keyword.strip()
     items = []
     seen = set()
@@ -562,22 +567,25 @@ def _search_tradingview(request: InstrumentSearchRequest) -> dict:
     if not items:
         add(keyword, "")
     if request.instrumentTypes:
-        allowed = set(request.instrumentTypes)
+        allowed = {item.value for item in request.instrumentTypes}
         items = [item for item in items if item.get("instrumentType") in allowed]
-    return {"items": items[: request.limit]}
+    return _search_data(items[: request.limit])
 
-
-def _fetch_tradingview_bars(request: BarRequest) -> dict:
-    """按 V1 请求通过 TradingView 拉取历史 K 线。"""
-    if request.adjustment == "hfq":
+def _fetch_tradingview_bars(request: BarRequest) -> pm.BarsData:
+    """通过 TradingView 读取历史 K 线并映射为协议 BarsData。"""
+    period = request.period.value
+    adjustment = request.adjustment.value
+    if adjustment == "hfq":
         raise _CapabilityError("TradingView does not support hfq adjustment")
-    timeframe = _TV_PERIOD_TO_TF.get(request.period)
+    timeframe = _TV_PERIOD_TO_TF.get(period)
     if timeframe is None:
-        raise _CapabilityError(f"TradingView does not support {request.period}")
-    adjust = _TV_ADJUST_TO_TF.get(request.adjustment, "none")
-    ref = request.instrument.providerRef or {}
-    exchange = str(ref.get("exchange") or request.instrument.exchange or "")
-    symbol = str(ref.get("symbol") or request.instrument.symbol)
+        raise _CapabilityError(f"TradingView does not support {period}")
+    adjust = _TV_ADJUST_TO_TF.get(adjustment, "none")
+    ref = _provider_ref(request.instrument)
+    exchange = str(ref.get("exchange") or "")
+    symbol = str(ref.get("symbol") or "")
+    if not symbol:
+        raise _RequestError("instrument.providerRef.symbol is required")
     try:
         src = TradingViewSource(adjust=adjust)
         src.connect()
@@ -588,31 +596,20 @@ def _fetch_tradingview_bars(request: BarRequest) -> dict:
         finally:
             src.disconnect()
     except Exception as exc:
-        raise _UpstreamError(str(exc))
-    session = _tv_session(symbol, exchange)
-    items = []
-    for bar in bars:
-        ts_ms = int(bar.ts_open)
-        items.append({
-            "timestamp": ts_ms,
-            "date": epoch_to_date_str(bar.ts_open),
-            "open": bar.open,
-            "high": bar.high,
-            "low": bar.low,
-            "close": bar.close,
-            "volume": bar.volume,
-        })
+        raise _UpstreamError(str(exc)) from exc
+    items = [
+        _bar_item(
+            timestamp=int(bar.ts_open),
+            open=bar.open,
+            high=bar.high,
+            low=bar.low,
+            close=bar.close,
+            volume=bar.volume,
+        )
+        for bar in bars
+    ]
     items = _paginate_bars(items, request.limit, request.beforeTimestamp)
-    return {
-        "instrumentId": request.instrument.id,
-        "period": request.period,
-        "adjustment": request.adjustment,
-        "aggregation": request.aggregation or _ORIGINAL_BAR_AGGREGATION,
-        "timezone": _TV_SESSION_TZ.get(session, "UTC"),
-        "items": items,
-        "olderData": _older_data(len(items), request.limit),
-    }
-
+    return _bars_data(items, request.limit)
 
 # ---------- 统一异常到错误响应 ----------
 
@@ -655,33 +652,46 @@ _HANDLERS = {
 
 @router.get("/api/v2/market-data/sources/{sourceId}/probe", response_model=None)
 def probe_market_data_source(source_id: str = Path(alias="sourceId")) -> dict | JSONResponse:
-    """探测数据源可用性，并补全 v2 的协议版本与市场模型。"""
+    """探测数据源可用性并返回协议 ProbeData。"""
     error = _source_error(source_id)
     if error:
         return error
-    result = _dispatch(_HANDLERS["probe"][source_id])
-    if isinstance(result, dict):
-        result["protocolVersion"] = PROTOCOL_VERSION
-        result["marketModels"] = _MARKET_MODELS_BY_SOURCE[source_id]
-    return result
+    raw = _HANDLERS["probe"][source_id]()
+    payload: dict[str, object] = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "status": raw["status"],
+        "checkedAt": raw["checkedAt"],
+        "marketModels": _MARKET_MODELS_BY_SOURCE[source_id],
+        "capabilities": raw["capabilities"],
+    }
+    if raw.get("message"):
+        payload["message"] = raw["message"]
+    try:
+        return _success(pm.ProbeData.model_validate(payload))
+    except ValidationError as exc:
+        return _failure(502, "INVALID_RESPONSE", f"probe payload does not match protocol: {exc}")
 
 
 @router.post("/api/v2/market-data/instruments/search", response_model=None)
-def search_instruments(request: InstrumentSearchRequest = Body(...)) -> dict | JSONResponse:
-    """搜索数据源标准品种目录。"""
-    error = _source_error(request.sourceId)
+def search_instruments(request: dict = Body(...)) -> dict | JSONResponse:
+    """搜索指定数据源的标准品种目录。"""
+    try:
+        parsed_request = pm.InstrumentSearchRequest.model_validate(request)
+    except ValidationError as exc:
+        return _failure(400, "INVALID_REQUEST", f"Invalid search request: {exc}")
+    error = _source_error(parsed_request.sourceId)
     if error:
         return error
-    return _dispatch(_HANDLERS["search"][request.sourceId], request)
+    return _dispatch(_HANDLERS["search"][parsed_request.sourceId], parsed_request)
 
 
 @router.post("/api/v2/market-data/bars", response_model=None)
 def fetch_bars(request: dict = Body(...)) -> dict | JSONResponse:
     """按 V1 请求读取数据源历史 K 线。"""
     try:
-        parsed_request = BarRequest.model_validate(request)
+        parsed_request = pm.BarsRequest.model_validate(request)
     except ValidationError as exc:
-        return _failure(400, "INVALID_REQUEST", "Invalid bars request", {"errors": exc.errors()})
+        return _failure(400, "INVALID_REQUEST", f"Invalid bars request: {exc}")
     error = _source_error(parsed_request.sourceId)
     if error:
         return error
@@ -690,12 +700,19 @@ def fetch_bars(request: dict = Body(...)) -> dict | JSONResponse:
 
 @router.post("/api/v2/market-data/timeshare")
 def fetch_time_share(request: dict = Body(...)) -> JSONResponse:
-    """声明当前数据源均未提供 V1 分时能力。"""
-    source_id = str(request.get("sourceId", ""))
-    error = _source_error(source_id)
+    """当前所有数据源均不支持分时：先按协议校验请求，再返回 UNSUPPORTED_CAPABILITY。"""
+    try:
+        parsed_request = pm.TimeShareRequest.model_validate(request)
+    except ValidationError as exc:
+        return _failure(400, "INVALID_REQUEST", f"Invalid timeshare request: {exc}")
+    error = _source_error(parsed_request.sourceId)
     if error:
         return error
-    return _failure(400, "UNSUPPORTED_CAPABILITY", f"{source_id} does not support timeshare")
+    return _failure(
+        400,
+        "UNSUPPORTED_CAPABILITY",
+        f"{parsed_request.sourceId} does not support timeshare",
+    )
 
 
 @router.post("/api/v2/market-data/snapshot", response_model=None)

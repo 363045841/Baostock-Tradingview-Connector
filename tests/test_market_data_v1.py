@@ -19,15 +19,27 @@ from data.tradingview.source import _TF_MAP
 
 
 def _request(source_id: str, **kwargs) -> BarRequest:
-    """构造统一的 V1 K 线请求。"""
-    return BarRequest.model_validate({
+    """构造符合协议契约的 K 线请求。"""
+    refs = {
+        "baostock": {"stockCode": "sh.600000"},
+        "finshare": {"futureCode": "CU0"},
+        "tradingview": {"exchange": "", "symbol": "sh.600000"},
+    }
+    payload = {
         "sourceId": source_id,
-        "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
+        "instrument": {"id": "id", "providerRef": refs[source_id]},
         "period": "D",
         "adjustment": "none",
+        "aggregation": "original",
         "limit": 2,
         **kwargs,
-    })
+    }
+    return BarRequest.model_validate(payload)
+
+
+def _dump(model) -> dict:
+    """协议模型转 JSON 字典。"""
+    return model.model_dump(mode="json", by_alias=True, exclude_unset=True)
 
 
 class MarketDataV1BarsTest(unittest.TestCase):
@@ -41,24 +53,26 @@ class MarketDataV1BarsTest(unittest.TestCase):
             {"date": "2024-01-02", "open": "2", "high": "2", "low": "2", "close": "2", "volume": "2"},
         ]
         with patch("api.market_data_v1.get_stock_k_data", return_value={"success": True, "data": rows}) as fetch:
-            result = _fetch_baostock_bars(_request("baostock"))
-        self.assertEqual([item["date"] for item in result["items"]], ["2024-01-02", "2024-01-03"])
+            result = _dump(_fetch_baostock_bars(_request("baostock")))
+        self.assertEqual(len(result["items"]), 2)
+        self.assertNotIn("date", result["items"][0])
+        self.assertLess(result["items"][0]["timestamp"], result["items"][1]["timestamp"])
         self.assertEqual(fetch.call_args.kwargs["start_date"], "1990-01-01")
 
     def test_finshare_cursor_is_exclusive_and_returns_previous_page_ascending(self):
         """游标不包含自身，上一页仍保持时间正序。"""
         items = [
-            {"timestamp": 3_000, "date": "1970-01-01"},
-            {"timestamp": 1_000, "date": "1970-01-01"},
-            {"timestamp": 2_000, "date": "1970-01-01"},
+            {"timestamp": 3_000, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1},
+            {"timestamp": 1_000, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1},
+            {"timestamp": 2_000, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1},
         ]
         request = _request(
             "finshare",
             beforeTimestamp=3_000,
-            instrument={"id": "id", "symbol": "CU0", "exchange": "SHFE"},
+            instrument={"id": "id", "providerRef": {"futureCode": "CU0"}},
         )
         with patch("api.market_data_v1.fetch_finshare_bars", return_value=items):
-            result = _fetch_finshare_bars(request)
+            result = _dump(_fetch_finshare_bars(request))
         self.assertEqual([item["timestamp"] for item in result["items"]], [1_000, 2_000])
 
     def test_tradingview_uses_latest_snapshot_and_applies_cursor(self):
@@ -71,7 +85,7 @@ class MarketDataV1BarsTest(unittest.TestCase):
         source = unittest.mock.MagicMock()
         source.latest_snapshot.return_value = bars
         with patch("api.market_data_v1.TradingViewSource", return_value=source):
-            result = _fetch_tradingview_bars(_request("tradingview", beforeTimestamp=3_000))
+            result = _dump(_fetch_tradingview_bars(_request("tradingview", beforeTimestamp=3_000)))
         self.assertEqual([item["timestamp"] for item in result["items"]], [1_000, 2_000])
         source.latest_snapshot.assert_called_once()
 
@@ -85,7 +99,7 @@ class MarketDataV1BarsTest(unittest.TestCase):
         with patch("api.market_data_v1.TradingViewSource", return_value=source):
             result = _fetch_tradingview_bars(_request("tradingview", period="240"))
         source.subscribe.assert_called_once_with("sh.600000", "4h")
-        self.assertEqual(result["period"], "240")
+        self.assertEqual(len(result.items), 1)
 
     def test_tradingview_period_mapping_targets_supported_timeframes(self):
         """能力声明里的每个周期都必须映射到数据源真实支持的 timeframe。"""
@@ -95,9 +109,10 @@ class MarketDataV1BarsTest(unittest.TestCase):
         """请求模型校验失败也返回 V1 标准错误码。"""
         response = fetch_bars({
             "sourceId": "baostock",
-            "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
+            "instrument": {"id": "baostock:stock:sh:600000", "providerRef": {"stockCode": "sh.600000"}},
             "period": "D",
             "adjustment": "none",
+            "aggregation": "original",
             "limit": 0,
         })
         self.assertEqual(response.status_code, 400)
@@ -107,9 +122,10 @@ class MarketDataV1BarsTest(unittest.TestCase):
         """已移除的日期范围参数不能被静默兼容。"""
         response = fetch_bars({
             "sourceId": "baostock",
-            "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
+            "instrument": {"id": "baostock:stock:sh:600000", "providerRef": {"stockCode": "sh.600000"}},
             "period": "D",
             "adjustment": "none",
+            "aggregation": "original",
             "limit": 2,
             "from": 1_000,
             "to": 2_000,
@@ -125,14 +141,14 @@ class MarketDataV1BarsTest(unittest.TestCase):
         with patch("api.market_data_v1.get_stock_k_data", return_value={"success": True, "data": rows}):
             result = fetch_bars({
                 "sourceId": "baostock",
-                "instrument": {"id": "id", "symbol": "sh.600000", "exchange": "SH"},
+                "instrument": {"id": "baostock:stock:sh:600000", "providerRef": {"stockCode": "sh.600000"}},
                 "period": "D",
                 "adjustment": "none",
                 "aggregation": "original",
                 "limit": 2,
                 "beforeTimestamp": 1_735_603_200_000,
             })
-        self.assertEqual(result["data"]["aggregation"], "original")
+        self.assertNotIn("aggregation", result["data"])
         self.assertEqual(result["data"]["olderData"], "exhausted")
 
 
@@ -149,6 +165,7 @@ class MarketDataV1ProbeTest(unittest.TestCase):
         self.assertIn("stock", result["capabilities"]["instrumentTypes"])
         self.assertIn("D", result["capabilities"]["bars"]["periods"])
         self.assertIn("qfq", result["capabilities"]["bars"]["adjustments"])
+        self.assertIs(result["capabilities"]["timeShare"], False)
 
     def test_tradingview_probe_declares_bar_capabilities(self):
         """TradingView probe 必须声明 K 线能力，供前端路由筛选 Provider。"""

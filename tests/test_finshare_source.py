@@ -19,6 +19,7 @@ class FinshareSourceTest(unittest.TestCase):
             "bars": {"periods": ["D"], "adjustments": ["none"]},
             "aggregations": ["original"],
             "liveBars": False,
+            "timeShare": False,
         })
 
     def test_search_maps_future_symbol_to_exchange(self):
@@ -47,7 +48,7 @@ class FinshareSourceTest(unittest.TestCase):
         with patch("data.finshare.source._import_sdk", return_value=sdk):
             result = fetch_bars("CU0", "2024-01-01", "2024-01-31")
         self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]["date"], "2024-01-01")
+        self.assertNotIn("date", result[0])
         self.assertEqual(result[0]["open"], 100)
         self.assertEqual(result[0]["high"], 110)
         self.assertEqual(result[0]["low"], 90)

@@ -6,8 +6,6 @@ from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from data.datetime_ts import epoch_to_date_str
-
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
@@ -59,6 +57,7 @@ def source_capabilities() -> dict[str, Any]:
         "bars": {"periods": ["D"], "adjustments": ["none"]},
         "aggregations": ["original"],
         "liveBars": False,
+        "timeShare": False,
     }
 
 
@@ -84,12 +83,14 @@ def _instrument(symbol: str, exchange: str) -> dict[str, Any]:
         "name": symbol,
         "instrumentType": "future",
         "exchange": exchange,
-        "sessionId": "CN",
+        "marketModelId": "CN",
         "currency": "CNY",
+        "volumeUnit": "contract",
         "providerRef": {"futureCode": symbol},
         "capabilities": {
             "bars": {"periods": ["D"], "adjustments": ["none"]},
-            "snapshot": True,
+            "tradingCalendar": False,
+            "timeShare": False,
         },
     }
 
@@ -108,13 +109,11 @@ def fetch_bars(code: str, start_date: str, end_date: str) -> list[dict[str, Any]
         timestamp = _timestamp_ms(record)
         items.append({
             "timestamp": timestamp,
-            "date": epoch_to_date_str(timestamp),
             "open": _number(_value(record, "open_price", "open")),
             "high": _number(_value(record, "high_price", "high")),
             "low": _number(_value(record, "low_price", "low")),
             "close": _number(_value(record, "close_price", "close")),
             "volume": _number(_value(record, "volume", "vol")),
-            "openInterest": _number(_value(record, "open_interest", "openInterest")),
         })
     return items
 
