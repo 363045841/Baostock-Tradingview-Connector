@@ -17,7 +17,6 @@ from . import protocol_models as pm
 
 from stock_service import get_stock_k_data
 from stock_directory import StockDirectoryError, search_stocks
-from data.tradingview.config import load_proxy_config
 from data.tradingview.source import TradingViewSource
 from data.tradingview.market_defaults import tv_auto_probe_plan
 from data.tradingview.symbol_lookup import lookup_tv_symbol_by_name
@@ -742,15 +741,6 @@ _SCANNER_HEADERS = {
 }
 
 
-def _scanner_proxies() -> Optional[dict[str, str]]:
-    """按仓库既有的代理优先级返回 requests 的代理配置。"""
-    if os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"):
-        # requests 默认读取环境变量，显式返回 None 让优先级保持在环境变量。
-        return None
-    proxy = load_proxy_config()
-    proxies = {scheme: proxy[scheme] for scheme in ("http", "https") if proxy.get(scheme)}
-    return proxies or None
-
 
 def _fetch_symbol_logos(market: str, body: dict) -> list[dict]:
     """代理 TradingView 扫描接口，只返回 `{s, d}` 行。"""
@@ -773,7 +763,6 @@ def _fetch_symbol_logos(market: str, body: dict) -> list[dict]:
             f"https://scanner.tradingview.com/{market}/scan",
             json={"symbols": {"tickers": cleaned}, "columns": ["logoid"]},
             headers=_SCANNER_HEADERS,
-            proxies=_scanner_proxies(),
             timeout=10,
         )
     except requests.RequestException as exc:

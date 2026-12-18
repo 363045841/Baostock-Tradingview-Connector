@@ -15,8 +15,6 @@ wheels/
 # Runtime logs
 *.log
 
-# Local runtime config (contains network proxy settings)
-config/proxy.json
 
 # 股票目录 SQLite 快照
 data/*.db

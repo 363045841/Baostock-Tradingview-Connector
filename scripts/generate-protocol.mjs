@@ -7,7 +7,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const generator = process.env.KMAP_PROTOCOL_GENERATOR ?? resolve(root, '..', 'kmap', 'protocol', 'generate.mjs')
 const result = spawnSync(
   process.execPath,
-  [generator, '--py-out', resolve(root, 'api'), ...process.argv.slice(2)],
+  [generator, '--py-out', resolve(root, 'api'), '--with-connector', ...process.argv.slice(2)],
   { stdio: 'inherit' },
 )
 process.exit(result.status ?? 1)

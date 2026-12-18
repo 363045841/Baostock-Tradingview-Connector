@@ -1,6 +1,8 @@
 import asyncio
+import os
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Query
@@ -12,6 +14,13 @@ from stock_directory import StockDirectoryError, list_stocks, warm_up
 from data.tradingview.source import TradingViewSource
 from data.datetime_ts import ts_open_to_ms, epoch_to_date_str
 from api.market_data_v1 import router as market_data_v1_router
+from connector_network import NetworkManager
+from network_api import create_network_router
+
+NETWORK_MANAGER = NetworkManager(
+    Path(os.environ.get("KCQ_CONNECTOR_DATA_ROOT") or os.getcwd()),
+    apply_environment=True,
+)
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -48,6 +57,7 @@ app.add_middleware(
     allow_private_network=True,
 )
 app.include_router(market_data_v1_router)
+app.include_router(create_network_router(NETWORK_MANAGER))
 
 
 class StockDataResponse(BaseModel):

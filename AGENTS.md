@@ -14,12 +14,17 @@ python server.py          # 如果 .venv 已激活
 - **两个数据源**：`/api/stock/*` 走 baostock（A 股），`/api/tradingview/*` 走 tvDatafeed 连 TradingView（全球品种）
 - 两个 remote：`gitee` + `github`
 
-## TradingView 代理
+## 出站网络代理
 
-tvDatafeed 底层走 WebSocket，部分环境需要代理才能连 TradingView。优先级（高→低）：
-1. 环境变量 `HTTP_PROXY` / `HTTPS_PROXY`
-2. `config/proxy.json` 显式配置（已 gitignore）
-3. Windows 注册表 WinINET 代理自动检测（兜底）
+代理配置归本 Connector 所有，持久化在 `<数据根>/network.json`（命令行缺省 `data/`），由
+`connector_network.NetworkManager` 统一管理，控制接口为 `GET/PUT /api/v2/connector/network`
+与 `POST /api/v2/connector/network/test`（仅限本机访问）。
+
+- `direct`：显式直连。
+- `direct`（缺省）：显式直连。
+- `environment`：读取进程启动时的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`。
+- `manual`：固定 `http` 或 `socks5` 端点，不读取环境变量，失败不回退直连。
+- 旧入口 `config/proxy.json` 与 Windows 注册表自动检测已删除；不再保留第二套代理配置。
 
 ## 数据包结构
 
@@ -31,7 +36,6 @@ data/
     ├── source.py           TvDatafeed 封装，含连接/订阅/快照/交易所自动探测
     ├── market_defaults.py   交易所解析、品种自动探测（A 股/港股/黄金/加密/指数）
     ├── symbol_lookup.py     中文/英文名称 → TradingView 交易所+代码映射
-    ├── config.py            配置加载（proxy.json）
     ├── bar_close_wait.py    K 线闭合状态判断
     └── errors.py            TradingView 错误消息格式化
 ```
@@ -57,7 +61,7 @@ Docker 使用官方 PyPI 源。
 
 - 测试：`uv run python -m unittest discover -s tests`；无 lint、无 typecheck，暂无 CI
 - 新增依赖：`tvdatafeed @ git+https://github.com/rongardF/tvdatafeed.git`
-- `data/config.py` 仅加载 `config/proxy.json`
+- `connector_network.py` 是网络配置唯一所有者；`network_api.py` 只暴露本机控制接口，不新增第二套代理配置
 
 ## Git 提交
 

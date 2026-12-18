@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import platform
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -18,7 +16,6 @@ from data.datetime_ts import datetime_to_ts_ms
 from data.tradingview.bar_close_wait import (
     seconds_until_bar_closes,
 )
-from data.tradingview.config import load_proxy_config
 from data.tradingview.market_defaults import (
     is_tv_exchange_auto,
     resolve_tv_fetch_pair,
@@ -35,52 +32,6 @@ _TV_WS_TIMEOUT_S = 10.0
 _TV_WS_TIMEOUT_ATTR = "_TvDatafeed__ws_timeout"
 # 单次 get_hist 总超时：需早于前端 15s 的 Effect.timeout，让业务错误先返回
 _TV_FETCH_TIMEOUT_S = 12.0
-
-def _ensure_proxy() -> None:
-    """Set HTTP_PROXY / HTTPS_PROXY env vars for tvDatafeed WebSocket connections.
-
-    Priority (first wins):
-      1. Env vars ``HTTP_PROXY`` / ``HTTPS_PROXY`` — already set by user
-      2. ``config/proxy.json`` — explicit static config
-      3. Windows registry (WinINET proxy) — auto-detect
-    """
-    if os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY"):
-        return
-
-    from data.tradingview.config import load_proxy_config
-
-    cfg = load_proxy_config()
-    if cfg.get("http"):
-        os.environ.setdefault("HTTP_PROXY", cfg["http"])
-    if cfg.get("https"):
-        os.environ.setdefault("HTTPS_PROXY", cfg["https"])
-    if cfg.get("no_proxy"):
-        os.environ.setdefault("NO_PROXY", cfg["no_proxy"])
-    if cfg:
-        proxy = cfg.get("http") or cfg.get("https") or ""
-        logger.info("Using proxy from config/proxy.json: %s", proxy)
-        return
-
-    # Fallback: Windows WinINET registry
-    if platform.system() != "Windows":
-        return
-    try:
-        import winreg  # type: ignore[import]
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        ) as key:
-            enabled = winreg.QueryValueEx(key, "ProxyEnable")[0]
-            server = winreg.QueryValueEx(key, "ProxyServer")[0]
-            if enabled and server:
-                proxy_url = f"http://{server}"
-                os.environ.setdefault("HTTP_PROXY", proxy_url)
-                os.environ.setdefault("HTTPS_PROXY", proxy_url)
-                logger.info("Using Windows proxy (auto-detected): %s", proxy_url)
-    except Exception:
-        logger.debug("Could not read Windows proxy settings", exc_info=True)
-
 
 _TF_MAP: dict[str, str] = {
     "1m":  "in_1_minute",
@@ -140,7 +91,6 @@ class TradingViewSource(DataSource):
         self._exchange = (exchange or "").strip().upper()
 
     def connect(self) -> None:
-        _ensure_proxy()
         try:
             from tvDatafeed import TvDatafeed
             if self._username and self._password:
