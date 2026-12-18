@@ -32,19 +32,19 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 # 数据源 ID
 _SUPPORTED_SOURCES = frozenset({"baostock", "tradingview", "finshare"})
 
-# TradingView 周期/复权到 tvDatafeed 的映射；能力声明由键集合派生，避免声明与实现漂移
-_TV_PERIOD_TO_TF = {
-    "1": "1m",
-    "5": "5m",
-    "15": "15m",
-    "30": "30m",
-    "60": "1h",
-    "240": "4h",
-    "D": "1d",
-    "W": "1w",
-    "M": "1M",
+# TradingView 周期唯一事实来源：规范周期对应 tvDatafeed timeframe 与单日估算根数。
+_TV_PERIOD_SPECS = {
+    "1": {"timeframe": "1m", "bars_per_day": 390},
+    "5": {"timeframe": "5m", "bars_per_day": 78},
+    "15": {"timeframe": "15m", "bars_per_day": 26},
+    "30": {"timeframe": "30m", "bars_per_day": 13},
+    "60": {"timeframe": "1h", "bars_per_day": 6.5},
+    "240": {"timeframe": "4h", "bars_per_day": 1.625},
+    "D": {"timeframe": "1d", "bars_per_day": 1},
+    "W": {"timeframe": "1w", "bars_per_day": 1 / 7},
+    "M": {"timeframe": "1M", "bars_per_day": 1 / 30},
 }
-_TV_PERIODS = list(_TV_PERIOD_TO_TF)
+_TV_PERIODS = list(_TV_PERIOD_SPECS)
 _TV_ADJUST_TO_TF = {"qfq": "dividends", "splits": "splits", "none": "none"}
 _TV_SOURCE_CAPABILITIES = {
     "instrumentTypes": ["stock", "index", "forex", "crypto", "unknown"],
@@ -57,17 +57,6 @@ _TV_SOURCE_CAPABILITIES = {
     "timeShare": False,
 }
 _MAX_BAR_LIMIT = 5000
-_TV_BARS_PER_DAY = {
-    "1": 390,
-    "5": 78,
-    "15": 26,
-    "30": 13,
-    "60": 6.5,
-    "240": 1.625,
-    "D": 1,
-    "W": 1 / 7,
-    "M": 1 / 30,
-}
 
 PROTOCOL_VERSION = "2"
 
@@ -206,9 +195,6 @@ def _bar_window_start(before_timestamp: int | None, limit: int, period: str) -> 
         else datetime.now(SHANGHAI_TZ)
     )
     days_per_bar = {
-        "D": 3,
-        "W": 21,
-        "M": 92,
         "5": 1 / 16,
         "15": 1 / 5,
         "30": 1 / 2,
@@ -244,14 +230,24 @@ def _tv_fetch_count(request: BarRequest) -> int:
         return request.limit
     cursor = datetime.fromtimestamp(request.beforeTimestamp / 1000, tz=timezone.utc)
     elapsed_days = max(0, (datetime.now(timezone.utc) - cursor).total_seconds() / 86400)
-    estimated = int(elapsed_days * _TV_BARS_PER_DAY[request.period.value] * 1.2) + request.limit + 2
+    period_spec = _TV_PERIOD_SPECS[request.period.root]
+    estimated = int(elapsed_days * period_spec["bars_per_day"] * 1.2) + request.limit + 2
     return min(_MAX_BAR_LIMIT, max(request.limit, estimated))
 
 
 # ---------- Baostock ----------
 
-# Baostock 源级与品种级共用能力声明，与 _fetch_baostock_bars 的周期/复权实现保持一致
-_BAOSTOCK_BAR_PERIODS = ["5", "15", "30", "60", "D", "W", "M"]
+# Baostock 周期唯一事实来源：规范周期对应 baostock 查询 frequency；能力声明由键集合派生。
+_BAOSTOCK_PERIOD_TO_FREQ = {
+    "5": "5",
+    "15": "15",
+    "30": "30",
+    "60": "60",
+    "D": "d",
+    "W": "w",
+    "M": "m",
+}
+_BAOSTOCK_BAR_PERIODS = list(_BAOSTOCK_PERIOD_TO_FREQ)
 _BAOSTOCK_BAR_ADJUSTMENTS = ["qfq", "hfq", "none"]
 _BAOSTOCK_SOURCE_CAPABILITIES = {
     "instrumentTypes": ["stock"],
@@ -348,14 +344,14 @@ def _search_baostock(request: InstrumentSearchRequest) -> pm.InstrumentSearchDat
 
 def _fetch_baostock_bars(request: BarRequest) -> pm.BarsData:
     """读取 Baostock 历史 K 线并映射为协议 BarsData。"""
-    period = request.period.value
+    period = request.period.root
     adjustment = request.adjustment.value
     if adjustment == "splits":
         raise _CapabilityError("Baostock does not support splits adjustment")
     if request.aggregation != pm.BarAggregation.original:
         raise _CapabilityError("Baostock supports original aggregation only")
-    period_map = {"D": "d", "W": "w", "M": "m", "5": "5", "15": "15", "30": "30", "60": "60"}
-    if period not in period_map:
+    frequency = _BAOSTOCK_PERIOD_TO_FREQ.get(period)
+    if frequency is None:
         raise _CapabilityError(f"Baostock does not support {period}")
     ref = _provider_ref(request.instrument)
     stock_code = ref.get("stockCode")
@@ -365,7 +361,7 @@ def _fetch_baostock_bars(request: BarRequest) -> pm.BarsData:
         stock_code=stock_code,
         start_date=_bar_window_start(request.beforeTimestamp, request.limit, period),
         end_date=_bar_window_end(request.beforeTimestamp),
-        frequency=period_map[period],
+        frequency=frequency,
         adjustflag={"qfq": "2", "hfq": "1", "none": "3"}[adjustment],
     )
     if not result.get("success"):
@@ -419,7 +415,7 @@ def _search_finshare(request: InstrumentSearchRequest) -> pm.InstrumentSearchDat
 
 def _fetch_finshare_bars(request: BarRequest) -> pm.BarsData:
     """读取 finshare 期货日线并映射为协议 BarsData。"""
-    period = request.period.value
+    period = request.period.root
     adjustment = request.adjustment.value
     if period != "D" or adjustment != "none":
         raise _CapabilityError("finshare supports daily bars with none adjustment only")
@@ -573,14 +569,15 @@ def _search_tradingview(request: InstrumentSearchRequest) -> pm.InstrumentSearch
 
 def _fetch_tradingview_bars(request: BarRequest) -> pm.BarsData:
     """通过 TradingView 读取历史 K 线并映射为协议 BarsData。"""
-    period = request.period.value
+    period = request.period.root
     adjustment = request.adjustment.value
     if adjustment == "hfq":
         raise _CapabilityError("TradingView does not support hfq adjustment")
-    timeframe = _TV_PERIOD_TO_TF.get(period)
+    period_spec = _TV_PERIOD_SPECS.get(period)
+    timeframe = None if period_spec is None else period_spec["timeframe"]
     if timeframe is None:
         raise _CapabilityError(f"TradingView does not support {period}")
-    adjust = _TV_ADJUST_TO_TF.get(adjustment, "none")
+    adjust = _TV_ADJUST_TO_TF[adjustment]
     ref = _provider_ref(request.instrument)
     exchange = str(ref.get("exchange") or "")
     symbol = str(ref.get("symbol") or "")

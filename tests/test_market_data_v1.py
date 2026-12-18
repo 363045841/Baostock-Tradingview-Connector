@@ -11,7 +11,7 @@ from api.market_data_v1 import (
     _fetch_tradingview_bars,
     _probe_baostock,
     _probe_tradingview,
-    _TV_PERIOD_TO_TF,
+    _TV_PERIOD_SPECS,
     fetch_bars,
 )
 from data.base import KlineBar
@@ -103,7 +103,9 @@ class MarketDataV1BarsTest(unittest.TestCase):
 
     def test_tradingview_period_mapping_targets_supported_timeframes(self):
         """能力声明里的每个周期都必须映射到数据源真实支持的 timeframe。"""
-        self.assertLessEqual(set(_TV_PERIOD_TO_TF.values()), set(_TF_MAP))
+        self.assertLessEqual(
+            {spec["timeframe"] for spec in _TV_PERIOD_SPECS.values()}, set(_TF_MAP)
+        )
 
     def test_invalid_limit_returns_v1_invalid_request_response(self):
         """请求模型校验失败也返回 V1 标准错误码。"""

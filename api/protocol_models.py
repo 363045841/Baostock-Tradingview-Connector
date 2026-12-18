@@ -39,18 +39,13 @@ class BarAggregation(Enum):
     ny_close = 'ny-close'
 
 
-class KLinePeriod(Enum):
-    field_1 = '1'
-    field_5 = '5'
-    field_15 = '15'
-    field_30 = '30'
-    field_60 = '60'
-    field_240 = '240'
-    D = 'D'
-    W = 'W'
-    M = 'M'
-    field_3M = '3M'
-    field_12M = '12M'
+class KLinePeriod(
+    RootModel[constr(pattern=r'^(?:[1-9][0-9]*[SDWM]|[1-9][0-9]*|[SDWM])$')]
+):
+    root: constr(pattern=r'^(?:[1-9][0-9]*[SDWM]|[1-9][0-9]*|[SDWM])$') = Field(
+        ...,
+        description='规范周期标识：正整数为分钟，或数量+单位 S/D/W/M；具体取值由数据源能力声明，不用固定枚举',
+    )
 
 
 class KLineAdjustment(Enum):
